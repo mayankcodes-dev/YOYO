@@ -30,6 +30,21 @@ export const storeRecentSearchedCities = async (req, res) => {
     }
 };
 
+const uploadAvatarToCloudinary = (buffer) =>
+    new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+            {
+                folder: 'yoyo/avatars',
+                width: 256,
+                height: 256,
+                crop: 'fill',
+                gravity: 'face',
+            },
+            (error, result) => (error ? reject(error) : resolve(result.secure_url))
+        );
+        stream.end(buffer);
+    });
+
 // ── PATCH /api/user/profile  (protected) ─────────────────────
 export const updateProfile = async (req, res) => {
     try {
@@ -39,12 +54,8 @@ export const updateProfile = async (req, res) => {
         if (username) user.username = username.trim().slice(0, 60);
         if (phone !== undefined) user.phone = phone.trim().slice(0, 15);
 
-        if (req.file) {
-            const result = await cloudinary.uploader.upload(req.file.path, {
-                folder: 'yoyo/avatars',
-                width: 256, height: 256, crop: 'fill', gravity: 'face',
-            });
-            user.image = result.secure_url;
+        if (req.file?.buffer) {
+            user.image = await uploadAvatarToCloudinary(req.file.buffer);
         }
 
         await user.save();

@@ -10,9 +10,9 @@
 import { createServer }  from 'http';
 import { Server }        from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
+import Redis             from 'ioredis';
 import mongoose          from 'mongoose';
 import connectDB         from './configs/db.js';
-import { createRedisClient } from './configs/redis.js';
 import { startScheduler } from './jobs/scheduler.js';
 import { initSocket }    from './socket/socketManager.js';
 import app               from './app.js';
@@ -23,10 +23,12 @@ const server = createServer(app);
 // ── CORS for Socket.io (reuse same origins as Express) ───────────
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:5173').split(',');
 const checkOrigin = (origin, cb) => {
-    if (!origin ||
+    if (origin && (
         origin.startsWith('http://localhost:') ||
         origin.startsWith('http://127.0.0.1:') ||
-        allowedOrigins.some(o => origin.startsWith(o.trim()))) {
+        allowedOrigins.some(o => origin === o.trim()))) {
+        cb(null, true);
+    } else if (!origin) {
         cb(null, true);
     } else {
         cb(new Error('CORS: Origin not allowed'));
@@ -46,8 +48,9 @@ const io = new Server(server, {
 initSocket(io);
 
 // ── Redis adapter (enables multi-instance Socket.io) ─────────────
-const pubClient = createRedisClient();
-const subClient = createRedisClient();
+const redisUrl  = process.env.UPSTASH_REDIS_URL;
+const pubClient = redisUrl ? new Redis(redisUrl, { lazyConnect: true }) : null;
+const subClient = redisUrl ? new Redis(redisUrl, { lazyConnect: true }) : null;
 
 if (pubClient && subClient) {
     Promise.all([pubClient.connect(), subClient.connect()])

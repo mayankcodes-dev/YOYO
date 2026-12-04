@@ -4,24 +4,28 @@ import Room    from '../models/Room.js';
 import Booking from '../models/Booking.js';
 import Review  from '../models/Review.js';
 import { ok, fail } from '../utils/respond.js';
+import { getAdminStatsCached } from '../utils/flightShield.js';
 
 // requireAdmin middleware is in server/middleware/authMiddleware.js
 
 // ── GET /api/admin/stats ──────────────────────────────────────
 export const getStats = async (req, res) => {
     try {
-        const [users, hotels, rooms, bookings, reviews] = await Promise.all([
-            User.countDocuments(),
-            Hotel.countDocuments(),
-            Room.countDocuments({ isDeleted: { $ne: true } }),
-            Booking.countDocuments(),
-            Review.countDocuments(),
-        ]);
-        const revenue = await Booking.aggregate([
-            { $match: { isPaid: true } },
-            { $group: { _id: null, total: { $sum: '$totalPrice' } } },
-        ]);
-        ok(res, { stats: { users, hotels, rooms, bookings, reviews, totalRevenue: revenue[0]?.total || 0 } });
+        const stats = await getAdminStatsCached(async () => {
+            const [users, hotels, rooms, bookings, reviews] = await Promise.all([
+                User.countDocuments(),
+                Hotel.countDocuments(),
+                Room.countDocuments({ isDeleted: { $ne: true } }),
+                Booking.countDocuments(),
+                Review.countDocuments(),
+            ]);
+            const revenue = await Booking.aggregate([
+                { $match: { isPaid: true } },
+                { $group: { _id: null, total: { $sum: '$totalPrice' } } },
+            ]);
+            return { users, hotels, rooms, bookings, reviews, totalRevenue: revenue[0]?.total || 0 };
+        });
+        ok(res, { stats });
     } catch (error) {
         fail(res, error.message);
     }

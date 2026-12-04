@@ -2,6 +2,7 @@ import Hotel from '../models/Hotel.js';
 import Room  from '../models/Room.js';
 import { v2 as cloudinary } from 'cloudinary';
 import { ok, fail } from '../utils/respond.js';
+import { getRoomsCached, invalidateRoomsCache } from '../utils/flightShield.js';
 
 // ── POST /api/rooms/  (protected hotelOwner) ──────────────────
 // C-2 FIX: images are now uploaded from the in-memory buffer (memoryStorage),
@@ -36,6 +37,7 @@ export const createRoom = async (req, res) => {
             category: category || 'Budget',
         });
 
+        await invalidateRoomsCache();
         ok(res, { message: 'Room created successfully' });
     } catch (error) {
         fail(res, error.message);
@@ -54,25 +56,30 @@ export const getRooms = async (req, res) => {
         const l = Math.min(50, parseInt(limit) || 12);
         const skip = paginate ? (p - 1) * l : 0;
 
-        const query = { isAvailable: true, isDeleted: { $ne: true } };
+        const keyParams = paginate ? { page: p, limit: l } : { all: true };
+        const resp = await getRoomsCached(keyParams, async () => {
+            const query = { isAvailable: true, isDeleted: { $ne: true } };
 
-        const [allRooms, total] = await Promise.all([
-            Room.find(query)
-                .populate({ path: 'hotel', options: { strictPopulate: false } })
-                .sort({ createdAt: -1 })
-                .skip(skip)
-                .limit(paginate ? l : 0) // 0 = no limit
-                .lean(),
-            paginate ? Room.countDocuments(query) : Promise.resolve(null),
-        ]);
+            const [allRooms, total] = await Promise.all([
+                Room.find(query)
+                    .populate({ path: 'hotel', options: { strictPopulate: false } })
+                    .sort({ createdAt: -1 })
+                    .skip(skip)
+                    .limit(paginate ? l : 0) // 0 = no limit
+                    .lean(),
+                paginate ? Room.countDocuments(query) : Promise.resolve(null),
+            ]);
 
-        // Filter out rooms where hotel failed to resolve
-        const rooms = allRooms.filter(r => r.hotel && r.hotel._id);
+            // Filter out rooms where hotel failed to resolve
+            const rooms = allRooms.filter(r => r.hotel && r.hotel._id);
 
-        const resp = { rooms };
-        if (paginate) {
-            resp.pagination = { page: p, limit: l, total, pages: Math.ceil(total / l) };
-        }
+            const payload = { rooms };
+            if (paginate) {
+                payload.pagination = { page: p, limit: l, total, pages: Math.ceil(total / l) };
+            }
+            return payload;
+        });
+
         ok(res, resp);
     } catch (error) {
         // Last-resort: return rooms without hotel details
@@ -114,6 +121,7 @@ export const toggleRoomAvailability = async (req, res) => {
 
         room.isAvailable = !room.isAvailable;
         await room.save();
+        await invalidateRoomsCache();
         ok(res, { message: 'Availability updated' });
     } catch (error) {
         fail(res, error.message);
@@ -144,6 +152,7 @@ export const updateRoom = async (req, res) => {
         }
 
         await room.save();
+        await invalidateRoomsCache();
         ok(res, { message: 'Room updated', room });
     } catch (error) {
         fail(res, error.message);
@@ -164,6 +173,7 @@ export const deleteRoom = async (req, res) => {
         );
         if (!room) return fail(res, 'Room not found or unauthorized', 404);
 
+        await invalidateRoomsCache();
         ok(res, { message: 'Room deleted' });
     } catch (error) {
         fail(res, error.message);

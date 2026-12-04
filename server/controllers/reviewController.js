@@ -2,6 +2,7 @@ import Review  from '../models/Review.js';
 import Booking from '../models/Booking.js';
 import Hotel   from '../models/Hotel.js';
 import { ok, fail } from '../utils/respond.js';
+import { getReviewsCached, invalidateHotelReviews } from '../utils/flightShield.js';
 
 // ── POST /api/reviews  (protected user) ──────────────────────
 export const createReview = async (req, res) => {
@@ -24,6 +25,7 @@ export const createReview = async (req, res) => {
 
         const review = await Review.create({ user: userId, hotel, room, rating: +rating, comment });
         await review.populate('user', 'username image');
+        await invalidateHotelReviews(hotel);
         ok(res, { review });
     } catch (error) {
         fail(res, error.message);
@@ -33,20 +35,25 @@ export const createReview = async (req, res) => {
 // ── GET /api/reviews/hotel/:hotelId  (public) ─────────────────
 export const getHotelReviews = async (req, res) => {
     try {
-        const reviews = await Review.find({ hotel: req.params.hotelId })
-            .populate('user', 'username image')
-            .sort({ createdAt: -1 });
+        const payload = await getReviewsCached(req.params.hotelId, async () => {
+            const reviews = await Review.find({ hotel: req.params.hotelId })
+                .populate('user', 'username image')
+                .sort({ createdAt: -1 })
+                .lean();
 
-        const avgRating = reviews.length
-            ? +(reviews.reduce((s, r) => s + r.rating, 0) / reviews.length).toFixed(1)
-            : 0;
+            const avgRating = reviews.length
+                ? +(reviews.reduce((s, r) => s + r.rating, 0) / reviews.length).toFixed(1)
+                : 0;
 
-        const distribution = [5, 4, 3, 2, 1].map(star => ({
-            star,
-            count: reviews.filter(r => r.rating === star).length,
-        }));
+            const distribution = [5, 4, 3, 2, 1].map(star => ({
+                star,
+                count: reviews.filter(r => r.rating === star).length,
+            }));
 
-        ok(res, { reviews, avgRating, totalReviews: reviews.length, distribution });
+            return { reviews, avgRating, totalReviews: reviews.length, distribution };
+        });
+
+        ok(res, payload);
     } catch (error) {
         fail(res, error.message);
     }
@@ -67,6 +74,7 @@ export const ownerResponse = async (req, res) => {
         ).populate('user', 'username image');
 
         if (!review) return fail(res, 'Review not found or unauthorized', 404);
+        await invalidateHotelReviews(review.hotel);
         ok(res, { review });
     } catch (error) {
         fail(res, error.message);
@@ -82,7 +90,9 @@ export const deleteReview = async (req, res) => {
         const canDelete = review.user.equals(req.user._id) || req.user.role === 'admin';
         if (!canDelete) return fail(res, 'Unauthorized', 403);
 
+        const hotelId = review.hotel;
         await review.deleteOne();
+        await invalidateHotelReviews(hotelId);
         ok(res, { message: 'Review deleted' });
     } catch (error) {
         fail(res, error.message);

@@ -134,7 +134,7 @@ const AllRooms = () => {
 
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [selectedSort, setSelectedSort] = useState("");
-  const [filters, setFilters] = useState({ roomType: [], priceRange: [], category: [], stars: [] });
+  const [filters, setFilters] = useState({ roomType: [], priceRange: [], category: [], stars: [], maxPrice: null, amenities: [] });
 
   // URL-driven search params
   const [cityInput,     setCityInput]     = useState(searchParams.get("destination") || "");
@@ -154,13 +154,29 @@ const AllRooms = () => {
       const { data } = await axios.post(`/api/ai/parse-search`, { query: nlpQuery });
       if (data.success && data.filters) {
         const f = data.filters;
-        if (f.city) { setCityInput(f.city); handleSearch(f.city); }
-        setFilters(prev => ({
-          ...prev,
-          roomType:   f.roomType   ? [f.roomType]   : prev.roomType,
-          category:   f.category   ? [f.category]   : prev.category,
-          priceRange: f.maxPrice   ? [`Under ₹${f.maxPrice}`] : prev.priceRange,
-        }));
+        const cleanCity = f.city && String(f.city).toLowerCase() !== "null" ? f.city.trim() : "";
+        if (cleanCity) {
+          setCityInput(cleanCity);
+          handleSearch(cleanCity);
+        } else {
+          setCityInput("");
+          handleSearch("");
+        }
+
+        const matchedRoomType = f.roomType && ROOM_TYPES.includes(f.roomType) ? [f.roomType] : [];
+        const matchedCategory = f.category && CATEGORIES.includes(f.category) ? [f.category] : [];
+        const cleanAmenities  = Array.isArray(f.amenities) ? f.amenities.filter(Boolean) : [];
+        const parsedMax       = Number(f.maxPrice);
+        const cleanMaxPrice   = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : null;
+
+        setFilters({
+          roomType:   matchedRoomType,
+          category:   matchedCategory,
+          priceRange: [],
+          stars:      [],
+          maxPrice:   cleanMaxPrice,
+          amenities:  cleanAmenities,
+        });
         toast.success('✨ Filters applied from AI search!');
       } else {
         toast.error(data.message || 'AI search could not parse your query');
@@ -189,11 +205,16 @@ const AllRooms = () => {
       .filter(room => {
         const matchType     = !filters.roomType.length   || filters.roomType.includes(room.roomType);
         const matchPrice    = matchesPrice(room, filters.priceRange);
-        const matchCategory = !filters.category.length  || filters.category.includes(room.category);
+        const matchMaxPrice = !filters.maxPrice          || room.pricePerNight <= filters.maxPrice;
+        const matchCategory = !filters.category.length   || filters.category.includes(room.category);
         const matchDest     = !destination               || room.hotel?.city?.toLowerCase().includes(destination.toLowerCase());
+        const roomAmenities = (room.amenities || []).map(a => a.toLowerCase());
+        const matchAmenities = !filters.amenities?.length || filters.amenities.every(req =>
+          roomAmenities.some(a => a.includes(req.toLowerCase()) || req.toLowerCase().includes(a))
+        );
         const avgRating     = room.avgRating ?? 4;
         const matchStars    = !filters.stars.length      || filters.stars.some(s => avgRating >= s);
-        return matchType && matchPrice && matchCategory && matchDest && matchStars;
+        return matchType && matchPrice && matchMaxPrice && matchCategory && matchDest && matchAmenities && matchStars;
       })
       .sort((a, b) => {
         if (selectedSort === "Price: Low to High")  return a.pricePerNight - b.pricePerNight;
@@ -205,7 +226,8 @@ const AllRooms = () => {
   }, [rooms, filters, selectedSort, destination]);
 
   const clearFilters = () => {
-    setFilters({ roomType: [], priceRange: [], category: [], stars: [] });
+    setFilters({ roomType: [], priceRange: [], category: [], stars: [], maxPrice: null, amenities: [] });
+    setNlpQuery("");
     setSelectedSort("");
     setSearchParams({});
     setCityInput("");
@@ -217,7 +239,13 @@ const AllRooms = () => {
   // roomsLoaded: true once the API call finishes (even if rooms array is empty)
   // Using roomsLoaded prevents showing skeleton cards when filters return 0 results
   const isLoading = !roomsLoaded;
-  const activeFilterCount = filters.roomType.length + filters.priceRange.length + filters.category.length + filters.stars.length;
+  const activeFilterCount =
+    filters.roomType.length +
+    filters.priceRange.length +
+    filters.category.length +
+    filters.stars.length +
+    (filters.maxPrice ? 1 : 0) +
+    (filters.amenities?.length || 0);
 
   return (
     <main
@@ -273,6 +301,31 @@ const AllRooms = () => {
           ) : "✨ Smart Filter"}
         </button>
       </motion.div>
+
+      {/* Active AI / budget / amenity chips */}
+      {(filters.maxPrice || (filters.amenities?.length > 0)) && (
+        <div className="mb-6 flex flex-wrap items-center gap-2">
+          {filters.maxPrice && (
+            <button
+              onClick={() => setFilters(p => ({ ...p, maxPrice: null }))}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold"
+              style={{ background: "var(--color-primary-light)", color: "var(--color-primary)" }}
+            >
+              Under ₹{filters.maxPrice.toLocaleString("en-IN")} ✕
+            </button>
+          )}
+          {(filters.amenities || []).map((am) => (
+            <button
+              key={am}
+              onClick={() => setFilters(p => ({ ...p, amenities: p.amenities.filter(a => a !== am) }))}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold"
+              style={{ background: "var(--color-surface-3)", color: "var(--color-text-primary)", border: "1px solid var(--color-border)" }}
+            >
+              {am} ✕
+            </button>
+          ))}
+        </div>
+      )}
 
 
       {/* Mobile filter toggle */}

@@ -1,11 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { io } from 'socket.io-client';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { useAppContext } from '../../context/AppContext';
 import toast from 'react-hot-toast';
 
-const SOCKET_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:4000';
+const POLL_INTERVAL_MS = 30_000;
 
 // ── Stat Card ─────────────────────────────────────────────────────
 const StatCard = ({ title, value, icon, color }) => (
@@ -46,7 +45,7 @@ const LiveBookingToast = ({ booking, onClose }) => (
       <p className="text-xs mt-0.5" style={{ color: 'var(--color-text-secondary)' }}>
         {booking?.message || `${booking?.booking?.guests || 1} guest(s) just booked`}
       </p>
-      <p className="text-xs mt-1 font-semibold" style={{ color: '#E8003D' }}>Live via Socket.io ⚡</p>
+      <p className="text-xs mt-1 font-semibold" style={{ color: '#E8003D' }}>Just arrived ⚡</p>
     </div>
     <button onClick={onClose} className="text-sm opacity-50 hover:opacity-100 shrink-0">✕</button>
   </motion.div>
@@ -60,21 +59,47 @@ const Dashboard = () => {
   const [dash,       setDash]       = useState(null);
   const [loading,    setLoading]    = useState(true);
   const [updatingId, setUpdatingId] = useState(null);
-  const [liveNotifs, setLiveNotifs] = useState([]); // array of live booking payloads
-  const socketRef = useRef(null);
+  const [liveNotifs, setLiveNotifs] = useState([]); // newly arrived booking notifications
+  const knownBookingIdsRef = useRef(null);
 
   // ── Fetch dashboard data ───────────────────────────────────────
-  const fetchDash = async () => {
+  const fetchDash = useCallback(async ({ silent = false } = {}) => {
     try {
-      setLoading(true);
+      if (!silent) setLoading(true);
       const { data } = await axios.get('/api/bookings/hotel', {
         headers: { Authorization: `Bearer ${await getToken()}` },
       });
-      if (data.success) setDash(data.dashboardData);
-      else toast.error(data.message);
-    } catch (err) { toast.error(err.message); }
-    finally { setLoading(false); }
-  };
+      if (data.success) {
+        const bookings = data.dashboardData?.bookings || [];
+        const incomingIds = new Set(bookings.map((b) => b._id));
+
+        // On background polls, surface newly created bookings as in-app toast alerts
+        if (silent && knownBookingIdsRef.current) {
+          const newBookings = bookings.filter((b) => !knownBookingIdsRef.current.has(b._id));
+          newBookings.forEach((b) => {
+            const id = `${b._id}-${Date.now()}`;
+            setLiveNotifs((prev) => [
+              ...prev,
+              {
+                id,
+                booking: b,
+                message: `${b.guests || 1} guest(s) · Check-in ${new Date(b.checkInDate).toLocaleDateString('en-IN')}`,
+              },
+            ]);
+            setTimeout(() => setLiveNotifs((prev) => prev.filter((n) => n.id !== id)), 8000);
+          });
+        }
+        knownBookingIdsRef.current = incomingIds;
+        setDash(data.dashboardData);
+      } else if (!silent) {
+        toast.error(data.message);
+      }
+    } catch (err) {
+      if (!silent) toast.error(err.message);
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [axios, getToken]);
 
   // ── Update booking status ──────────────────────────────────────
   const updateStatus = async (bookingId, status) => {
@@ -83,41 +108,23 @@ const Dashboard = () => {
       const { data } = await axios.patch(`/api/bookings/${bookingId}/status`, { status }, {
         headers: { Authorization: `Bearer ${await getToken()}` },
       });
-      if (data.success) { toast.success(`Booking ${status}`); fetchDash(); }
+      if (data.success) { toast.success(`Booking ${status}`); fetchDash({ silent: true }); }
       else toast.error(data.message);
     } catch (err) { toast.error(err.message); }
     finally { setUpdatingId(null); }
   };
 
-  // ── Socket.io — join owner notification channel ────────────────
+  // ── Background polling — Lambda-compatible owner updates ──────
   useEffect(() => {
     fetchDash();
+    if (!user?._id) return undefined;
 
-    if (!user?._id) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) fetchDash({ silent: true });
+    }, POLL_INTERVAL_MS);
 
-    const socket = io(SOCKET_URL, {
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: 5,
-    });
-
-    socket.on('connect', () => {
-      socket.emit('join:owner', user._id);
-      console.log('[Dashboard] Joined owner notification channel');
-    });
-
-    // New booking → show live toast + refresh table
-    socket.on('new:booking', (payload) => {
-      const id = Date.now();
-      setLiveNotifs(prev => [...prev, { id, ...payload }]);
-      // Auto-remove after 8 seconds
-      setTimeout(() => setLiveNotifs(prev => prev.filter(n => n.id !== id)), 8000);
-      // Refresh dashboard data
-      fetchDash();
-    });
-
-    socketRef.current = socket;
-    return () => socket.disconnect();
-  }, [user?._id]);
+    return () => clearInterval(timer);
+  }, [user?._id, fetchDash]);
 
   if (loading) return (
     <div className="p-6 flex flex-col gap-4">
@@ -155,7 +162,7 @@ const Dashboard = () => {
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
             <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
           </span>
-          Live updates active
+          Auto-refresh active (30s)
         </div>
       </div>
 

@@ -11,6 +11,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import Booking from '../models/Booking.js';
 import Review  from '../models/Review.js';
 import { ok, fail } from '../utils/respond.js';
+import { getNlpSearchCached, getReviewSummaryCached } from '../utils/flightShield.js';
 
 // Model names verified via ModelService.ListModels + API error messages (Oct 2026).
 // Using 'gemini-flash-lite-latest' as primary for fast, sub-2s latency without heavy thinking tokens.
@@ -155,6 +156,50 @@ export const aiChat = async (req, res) => {
     }
 };
 
+// ── Allowed NLP filter sets (kept in sync with Room.js & client filters.js) ─
+const ALLOWED_ROOM_TYPES = new Set([
+    'Single Bed',
+    'Double Bed',
+    'Family Suite',
+    'Luxury Suite',
+    'Mountain View Cottage',
+    'Heritage Suite',
+    'Business Suite',
+]);
+const ALLOWED_CATEGORIES = new Set(['Budget', 'Premium', 'Luxury', 'Villa', 'Business']);
+const ALLOWED_AMENITIES  = new Set([
+    'Free Wi-Fi',
+    'Pool Access',
+    'Air Conditioning',
+    'Free Breakfast',
+    'Parking',
+    'Gym',
+    'Spa',
+    'Room Service',
+    'Mountain View',
+]);
+
+const sanitizeParsedFilters = (raw = {}) => {
+    const cleanCity = typeof raw.city === 'string' && raw.city.trim() && raw.city.trim().toLowerCase() !== 'null'
+        ? raw.city.trim()
+        : null;
+    const cleanRoomType = ALLOWED_ROOM_TYPES.has(raw.roomType) ? raw.roomType : null;
+    const cleanCategory = ALLOWED_CATEGORIES.has(raw.category) ? raw.category : null;
+    const cleanAmenities = Array.isArray(raw.amenities)
+        ? raw.amenities.filter((a) => ALLOWED_AMENITIES.has(a))
+        : [];
+    const parsedMax = Number(raw.maxPrice);
+    const cleanMaxPrice = Number.isFinite(parsedMax) && parsedMax > 0 ? Math.round(parsedMax) : null;
+
+    return {
+        city: cleanCity,
+        roomType: cleanRoomType,
+        amenities: cleanAmenities,
+        maxPrice: cleanMaxPrice,
+        category: cleanCategory,
+    };
+};
+
 // ── POST /api/ai/parse-search ─────────────────────────────────────
 export const parseSearch = async (req, res) => {
     try {
@@ -167,34 +212,37 @@ Extract structured filter params from this user query: "${query}"
 Return ONLY valid JSON (no explanation, no markdown) in this exact shape:
 {
   "city": "string or null",
-  "roomType": "Single Room|Double Room|Suite|Deluxe Room|null",
-  "amenities": ["Free Wi-Fi","Pool Access","Air Conditioning","Free Breakfast","Parking","Gym","Spa","Room Service"],
+  "roomType": "Single Bed|Double Bed|Family Suite|Luxury Suite|Mountain View Cottage|Heritage Suite|Business Suite|null",
+  "amenities": ["Free Wi-Fi","Pool Access","Air Conditioning","Free Breakfast","Parking","Gym","Spa","Room Service","Mountain View"],
   "maxPrice": number or null,
-  "category": "Budget|Standard|Luxury|null"
+  "category": "Budget|Premium|Luxury|Villa|Business|null"
 }
 
 Rules:
-- amenities must be from the allowed list only, as an array
-- maxPrice is per night in INR as a plain number
+- amenities must be from the allowed list only, as an array (empty array if none mentioned)
+- maxPrice is per night in INR as a plain number or null
 - city must be an Indian city name or null
 - roomType must exactly match one allowed value or null
 - category must exactly match one allowed value or null`;
 
-        const filters = await geminiRequest(
-            'You are a JSON-only search parser. Return only valid JSON, no markdown, no explanation.',
-            async (model) => {
-                const result = await model.generateContent(prompt);
-                const raw    = result.response.text()?.trim() || '{}';
-                // Strip markdown code fences (```json ... ``` or ``` ... ```)
-                const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-                const match    = stripped.match(/\{[\s\S]*\}/);
-                try {
-                    return match ? JSON.parse(match[0]) : {};
-                } catch {
-                    console.warn('[AI] parse-search JSON.parse failed, raw:', raw.slice(0, 200));
-                    return {};
+        const filters = await getNlpSearchCached(query, async () =>
+            geminiRequest(
+                'You are a JSON-only search parser. Return only valid JSON, no markdown, no explanation.',
+                async (model) => {
+                    const result   = await model.generateContent(prompt);
+                    const raw      = result.response.text()?.trim() || '{}';
+                    // Strip markdown code fences (```json ... ``` or ``` ... ```)
+                    const stripped = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+                    const match    = stripped.match(/\{[\s\S]*\}/);
+                    try {
+                        const parsed = match ? JSON.parse(match[0]) : {};
+                        return sanitizeParsedFilters(parsed);
+                    } catch {
+                        console.warn('[AI] parse-search JSON.parse failed, raw:', raw.slice(0, 200));
+                        return {};
+                    }
                 }
-            }
+            )
         );
         if (!filters || Object.keys(filters).length === 0) {
             return fail(res, 'Could not extract filters from query — try being more specific');
@@ -206,38 +254,39 @@ Rules:
     }
 };
 
-// ── Simple in-memory cache for review summaries (TTL: 12 hours) ──
-const summaryCache = new Map();
-const CACHE_TTL    = 12 * 60 * 60 * 1000;
-
 // ── GET /api/ai/review-summary/:hotelId ──────────────────────────
 export const reviewSummary = async (req, res) => {
     try {
         const { hotelId } = req.params;
         if (!hotelId) return fail(res, 'Hotel ID required');
 
-        const cached = summaryCache.get(hotelId);
-        if (cached && Date.now() - cached.cachedAt < CACHE_TTL)
-            return ok(res, { summary: cached.summary, fromCache: true });
-
-        const reviews = await Review.find({ hotel: hotelId }).sort({ createdAt: -1 }).limit(30).lean();
-        if (reviews.length < 3) return fail(res, 'Not enough reviews to summarize');
-
-        const reviewText = reviews.map(r => `Rating: ${r.rating}/5 - "${r.comment}"`).join('\n');
-
-        const summary = await geminiRequest(
-            'You are a hotel review summarizer. Write clear, concise prose summaries.',
-            async (model) => {
-                const result = await model.generateContent(
-                    `Summarize these hotel reviews in 2-3 concise sentences.\nMention what guests love most, any common complaint, and overall sentiment.\nBe specific, not generic. Flowing prose only, no bullet points.\n\nReviews:\n${reviewText}`
-                );
-                return result.response.text()?.trim() || 'Guests have had a great experience at this property.';
+        let cacheHit = true;
+        const data = await getReviewSummaryCached(hotelId, async () => {
+            cacheHit = false;
+            const reviews = await Review.find({ hotel: hotelId }).sort({ createdAt: -1 }).limit(30).lean();
+            if (reviews.length < 3) {
+                const err = new Error('Not enough reviews to summarize');
+                err.status = 400;
+                throw err;
             }
-        );
-        summaryCache.set(hotelId, { summary, cachedAt: Date.now() });
-        ok(res, { summary, reviewCount: reviews.length });
+
+            const reviewText = reviews.map(r => `Rating: ${r.rating}/5 - "${r.comment}"`).join('\n');
+            const summary = await geminiRequest(
+                'You are a hotel review summarizer. Write clear, concise prose summaries.',
+                async (model) => {
+                    const result = await model.generateContent(
+                        `Summarize these hotel reviews in 2-3 concise sentences.\nMention what guests love most, any common complaint, and overall sentiment.\nBe specific, not generic. Flowing prose only, no bullet points.\n\nReviews:\n${reviewText}`
+                    );
+                    return result.response.text()?.trim() || 'Guests have had a great experience at this property.';
+                }
+            );
+            return { summary, reviewCount: reviews.length };
+        });
+
+        ok(res, { ...data, fromCache: cacheHit });
 
     } catch (error) {
+        if (error.status === 400) return fail(res, error.message, 400);
         console.error('[AI] review-summary error:', error.message);
         fail(res, 'Could not generate summary');
     }
