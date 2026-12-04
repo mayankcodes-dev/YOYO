@@ -250,7 +250,8 @@ export const getUserBookings = async (req, res) => {
 
         const [bookings, total] = await Promise.all([
             Booking.find({ user: req.user._id })
-                .populate('room hotel')
+                .populate('hotel')
+                .populate({ path: 'room', populate: { path: 'hotel', select: 'name city address' } })
                 .sort({ createdAt: -1 })
                 .skip((p - 1) * l)
                 .limit(l),

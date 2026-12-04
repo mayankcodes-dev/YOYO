@@ -225,7 +225,7 @@ const BookingCard = ({ booking, index, onCancelled }) => {
           <div className="sm:w-44 h-44 sm:h-auto shrink-0">
             <img
               src={booking.room?.images?.[0]}
-              alt={booking.room?.hotel?.name || "Room"}
+              alt={booking.hotel?.name || booking.room?.hotel?.name || "Room"}
               className="w-full h-full object-cover"
               loading="lazy"
             />
@@ -237,7 +237,7 @@ const BookingCard = ({ booking, index, onCancelled }) => {
               <div>
                 <h3 className="font-bold text-lg leading-tight"
                   style={{ color: "var(--color-text-primary)" }}>
-                  {booking.room?.hotel?.name || "Unnamed Hotel"}
+                  {booking.hotel?.name || booking.room?.hotel?.name || "Unnamed Hotel"}
                 </h3>
                 <p className="text-sm mt-1 flex items-center gap-1"
                   style={{ color: "var(--color-text-secondary)" }}>
@@ -245,7 +245,7 @@ const BookingCard = ({ booking, index, onCancelled }) => {
                     className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
                     <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0118 0z"/><circle cx="12" cy="10" r="3"/>
                   </svg>
-                  {booking.room?.hotel?.city}, India
+                  {[booking.hotel?.city || booking.room?.hotel?.city, "India"].filter(Boolean).join(", ")}
                 </p>
               </div>
               <StatusBadge status={booking.isPaid ? "paid" : booking.status || "pending"} />
